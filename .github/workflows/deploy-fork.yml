@@ -1,0 +1,123 @@
+name: Deploy Fork EdgeEver
+
+# Deploys this deployment Fork directly from GitHub Actions with a Cloudflare
+# API token and Account ID stored as repository secrets, without relying on the
+# Cloudflare Git integration. Every push to main (including the commits
+# published by "Update deployed EdgeEver") rebuilds the product, applies
+# pending remote D1 migrations, publishes the Worker, and verifies the live
+# deployment health.
+#
+# Required repository secrets (Settings → Secrets and variables → Actions):
+#   CLOUDFLARE_API_TOKEN   Token with Workers Scripts edit + D1 read/edit permissions
+#   CLOUDFLARE_ACCOUNT_ID  ID of the Cloudflare account that owns the Worker
+#
+# Everything else is pinned below as plain values. This file lives under
+# .github/workflows/, which the daily "Update deployed EdgeEver" upstream sync
+# never rewrites, so the pinned resources survive every sync without enabling
+# customized-fork mode; scripts/run-wrangler.mjs applies them as overrides on
+# top of the wrangler.toml defaults at deploy time.
+#
+# Optional secrets, only needed to (re)provision the Worker authentication
+# Secret; an existing Worker's Secret is otherwise always preserved:
+#   EDGE_EVER_AUTH_USERNAME, EDGE_EVER_AUTH_PASSWORD
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: edgeever-fork-deployment
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    # Fork-owned deployment path. The official repository and other downstream
+    # Forks must never run this job.
+    if: github.repository == 'helios0110/edgeever'
+    name: Build and deploy Fork Worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      # Pinned Fork resources (this sync-protected workflow file is their home).
+      EDGE_EVER_WORKER_NAME: edgeever
+      EDGE_EVER_D1_DATABASE_NAME: edgeever
+      EDGE_EVER_D1_DATABASE_ID: f90cef43-628f-42a0-b2e0-fe9665dcbac7
+      EDGE_EVER_R2_BUCKET_NAME: edgeever-resources
+      EDGE_EVER_CUSTOM_DOMAIN: helios-den.jiadi.me
+      EDGE_EVER_DEPLOYMENT_URL: helios-den.jiadi.me
+      # Optional initial-provisioning credentials (see header); an existing
+      # Worker's authentication Secret is preserved when these are unset.
+      EDGE_EVER_AUTH_USERNAME: ${{ secrets.EDGE_EVER_AUTH_USERNAME }}
+      EDGE_EVER_AUTH_PASSWORD: ${{ secrets.EDGE_EVER_AUTH_PASSWORD }}
+      EDGE_EVER_DEPLOYMENT_TRIGGER: ${{ github.event_name == 'push' && 'main_push' || 'manual' }}
+      EDGE_EVER_DEPLOYMENT_METHOD: "github_actions"
+
+    steps:
+      - name: Check Cloudflare credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=()
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
+            missing+=("CLOUDFLARE_API_TOKEN")
+          fi
+          if [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+            missing+=("CLOUDFLARE_ACCOUNT_ID")
+          fi
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error title=Missing Cloudflare secrets::Add ${missing[*]} under Settings → Secrets and variables → Actions, then rerun this workflow."
+            exit 1
+          fi
+          echo "Cloudflare credentials are configured."
+
+      - name: Verify configured Cloudflare resources exist
+        shell: bash
+        run: |
+          set -euo pipefail
+          api="https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}"
+          d1_list=$(curl -sS -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" "$api/d1/database?per_page=100")
+          if [[ "$(jq -r '.success' <<<"$d1_list")" != "true" ]]; then
+            echo "::error title=Cloudflare D1 API error::$(jq -r '.errors[0].message // "unknown error"' <<<"$d1_list")"
+            exit 1
+          fi
+          r2_list=$(curl -sS -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" "$api/r2/buckets")
+          if [[ "$(jq -r '.success' <<<"$r2_list")" != "true" ]]; then
+            echo "::error title=Cloudflare R2 API error::$(jq -r '.errors[0].message // "unknown error"' <<<"$r2_list")"
+            exit 1
+          fi
+          missing=()
+          jq -e --arg id "$EDGE_EVER_D1_DATABASE_ID" '(.result // [])[] | select(.uuid == $id)' <<<"$d1_list" > /dev/null || missing+=("D1 database ID $EDGE_EVER_D1_DATABASE_ID")
+          jq -e --arg name "$EDGE_EVER_R2_BUCKET_NAME" '(.result.buckets // [])[] | select(.name == $name)' <<<"$r2_list" > /dev/null || missing+=("R2 bucket $EDGE_EVER_R2_BUCKET_NAME")
+          if [[ "${#missing[@]}" -gt 0 ]]; then
+            echo "::error title=Cloudflare resource not found::${missing[*]} are not visible to this API token in this account. Existing D1: [$(jq -r '[(.result // [])[].name] | join(", ")' <<<"$d1_list")] Existing R2: [$(jq -r '[(.result.buckets // [])[].name] | join(", ")' <<<"$r2_list")]"
+            exit 1
+          fi
+          echo "Configured Cloudflare resources verified."
+
+      - name: Checkout deployment Fork
+        uses: actions/checkout@v5
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies
+        run: |
+          for attempt in 1 2 3; do
+            if bun install --frozen-lockfile; then
+              exit 0
+            fi
+            if [[ "$attempt" = "3" ]]; then
+              exit 1
+            fi
+            sleep "$((15 * attempt))"
+          done
+
+      - name: Build, migrate, and deploy Worker
+        run: bun run deploy
