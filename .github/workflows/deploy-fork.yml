@@ -51,7 +51,7 @@ jobs:
       EDGE_EVER_D1_DATABASE_ID: f90cef43-628f-42a0-b2e0-fe9665dcbac7
       EDGE_EVER_R2_BUCKET_NAME: edgeever-resources
       EDGE_EVER_CUSTOM_DOMAIN: helios-den.jiadi.me
-      EDGE_EVER_DEPLOYMENT_URL: helios-den.jiadi.me
+      EDGE_EVER_DEPLOYMENT_URL: https://edgeever.helios-0110.workers.dev
       # Optional initial-provisioning credentials (see header); an existing
       # Worker's authentication Secret is preserved when these are unset.
       EDGE_EVER_AUTH_USERNAME: ${{ secrets.EDGE_EVER_AUTH_USERNAME }}
